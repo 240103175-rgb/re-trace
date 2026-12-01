@@ -1,0 +1,54 @@
+# OpenTelemetry Collector: one OTLP endpoint for both environments, fan-out per signal.
+#   traces  -> Tempo
+#   metrics -> Prometheus (scraped from :8889)
+#   logs    -> Loki (native OTLP)
+receivers:
+  otlp:
+    protocols:
+      grpc: { endpoint: 0.0.0.0:4317 }
+      http: { endpoint: 0.0.0.0:4318 }
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+  batch: {}
+  # Defence in depth: the app never sends credentials, but drop them if anything ever does.
+  attributes/scrub:
+    actions:
+      - { key: http.request.header.authorization, action: delete }
+      - { key: password, action: delete }
+      - { key: token, action: delete }
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls: { insecure: true }
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    # service.name, service.version, deployment.environment.name become labels
+    # (job, service_version, deployment_environment_name) on every series.
+    resource_to_telemetry_conversion: { enabled: true }
+    enable_open_metrics: true
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
+
+extensions:
+  health_check: { endpoint: 0.0.0.0:13133 }
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/scrub, batch]
+      exporters: [otlp/tempo]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, attributes/scrub, batch]
+      exporters: [otlphttp/loki]

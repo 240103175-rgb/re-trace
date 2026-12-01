@@ -1,0 +1,168 @@
+# Manual promotion DEVELOPMENT -> PRODUCTION.
+# Nothing is rebuilt: the exact image that ran in development is re-tagged `production` and deployed.
+# Run it from Actions -> "Promote to production" -> Run workflow. The `production` GitHub environment
+# should have required reviewers, so the deploy job also waits for an explicit approval.
+name: Promote to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Image to promote, e.g. sha-1a2b3c4. Empty = whatever development runs now."
+        required: false
+        default: ""
+      reason:
+        description: "What is being released (goes into the release tag and summary)"
+        required: true
+      skip_dev_check:
+        description: "Rollback mode: allow a version that development is not running now"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write # release tag
+  packages: write # re-tag the image
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify the candidate in development
+    runs-on: ubuntu-latest
+    environment: development
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve the image
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [ -n "$INPUT_VERSION" ]; then
+            TAG="$INPUT_VERSION"
+          else
+            REV=$(docker buildx imagetools inspect "$IMAGE:development" --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}')
+            TAG="sha-$REV"
+          fi
+          case "$TAG" in sha-*) ;; *) echo "::error::version must look like sha-<commit>"; exit 1 ;; esac
+          docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null || { echo "::error::$IMAGE:$TAG does not exist. Deploy it to development first."; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=${TAG#sha-}" >> "$GITHUB_OUTPUT"
+          echo "Candidate: $IMAGE:$TAG"
+
+      - name: Development is healthy and runs the candidate
+        if: vars.APP_URL != ''
+        env:
+          SKIP: ${{ inputs.skip_dev_check }}
+          WANT: ${{ steps.resolve.outputs.sha }}
+        run: |
+          body=$(curl -fsS "${{ vars.APP_URL }}/healthz") || { echo "::error::development is not healthy"; exit 1; }
+          echo "$body"
+          if ! echo "$body" | grep -q "\"version\":\"$WANT\""; then
+            if [ "$SKIP" = "true" ]; then echo "::warning::development runs a different version (rollback mode)"; else
+              echo "::error::development does not run $WANT. Promote only what was tested in development, or set skip_dev_check for a rollback."; exit 1; fi
+          fi
+
+  promote:
+    name: Promote and deploy
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: production # required reviewers = manual approval gate
+      url: ${{ vars.APP_URL }}
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+      SHA: ${{ needs.verify.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the release tag points at the promoted commit
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Remember the current production image (for rollback)
+        id: previous
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          REV=$(docker buildx imagetools inspect "$IMAGE:production" --format '{{ index .Image.Config.Labels "org.opencontainers.image.revision" }}' 2>/dev/null || true)
+          echo "tag=${REV:+sha-$REV}" >> "$GITHUB_OUTPUT"
+          echo "Previous production: ${REV:-none}"
+
+      - name: Promote image (re-tag, no rebuild)
+        run: docker buildx imagetools create --tag "$IMAGE:production" "$IMAGE:$TAG"
+
+      - name: Deploy to the production server
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH || 'kaskelen-booking/deploy' }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./deploy/remote-deploy.sh app-prod
+
+      - name: Smoke test
+        id: smoke
+        if: vars.APP_URL != ''
+        run: |
+          for i in $(seq 1 24); do
+            body=$(curl -fsS "${{ vars.APP_URL }}/healthz" || true)
+            echo "$body"
+            if echo "$body" | grep -q "\"version\":\"$SHA\""; then exit 0; fi
+            sleep 5
+          done
+          echo "::error::production did not become healthy on $SHA"
+          exit 1
+
+      - name: Roll back on failure
+        if: failure() && steps.previous.outputs.tag != ''
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.tag }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH || 'kaskelen-booking/deploy' }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "::warning::Rolling production back to $PREVIOUS"
+          docker buildx imagetools create --tag "$IMAGE:production" "$IMAGE:$PREVIOUS"
+          ./deploy/remote-deploy.sh app-prod
+
+      - name: Release tag
+        env:
+          REASON: ${{ inputs.reason }}
+        run: |
+          NAME="prod-$(date -u +%Y%m%d-%H%M)-$SHA"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$NAME" "$(git rev-parse "$SHA^{commit}")" -m "Production: $REASON"
+          git push origin "$NAME"
+
+      - name: Summary
+        if: always()
+        env:
+          REASON: ${{ inputs.reason }}
+        run: |
+          {
+            echo "### Promotion to production: ${{ job.status }}"
+            echo "- Image: \`$IMAGE:$TAG\` → \`production\`"
+            echo "- Previous: \`${{ steps.previous.outputs.tag || 'none' }}\`"
+            echo "- Reason: $REASON"
+            echo "- Triggered by: ${{ github.actor }} (approval recorded on the production environment)"
+          } >> "$GITHUB_STEP_SUMMARY"

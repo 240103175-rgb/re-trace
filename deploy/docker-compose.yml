@@ -1,0 +1,144 @@
+# Re:Trace runtime: two isolated app environments + the observability stack + the AI on-call agent.
+#
+#   app-dev   development  :3201  image tag ${DEV_TAG}  (auto-deployed from main)
+#   app-prod  production   :3202  image tag ${PROD_TAG} (only via the manual "Promote to production" workflow)
+#   grafana                :3000  dashboards, logs (Loki), traces (Tempo), metrics (Prometheus)
+#
+# The environments share nothing but the telemetry pipeline: separate containers, env files,
+# databases (volumes) and image tags. Every signal carries deployment.environment.name.
+#
+# Usage (on the server, from this folder):
+#   cp .env.example .env            # fill in secrets
+#   docker compose up -d            # everything
+#   docker compose up -d --build app-dev   # local build instead of pulling from GHCR
+
+name: retrace
+
+x-app: &app
+  restart: unless-stopped
+  depends_on: [otel-collector]
+  networks: [retrace]
+
+services:
+  app-dev:
+    <<: *app
+    image: ${IMAGE:-retrace}:${DEV_TAG:-development}
+    build: { context: .., args: { APP_VERSION: local } }
+    env_file: env/development.env
+    hostname: app-dev
+    ports: ["${DEV_PORT:-3201}:3200"]
+    volumes: [dev-data:/app/backend/data]
+
+  app-prod:
+    <<: *app
+    image: ${IMAGE:-retrace}:${PROD_TAG:-production}
+    env_file: env/production.env
+    hostname: app-prod
+    ports: ["${PROD_PORT:-3202}:3200"]
+    volumes: [prod-data:/app/backend/data]
+
+  # ---------- telemetry pipeline ----------
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.128.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes: [./otel-collector/config.yaml:/etc/otelcol/config.yaml:ro]
+    restart: unless-stopped
+    depends_on: [tempo, loki]
+    networks: [retrace]
+
+  prometheus:
+    image: prom/prometheus:v3.4.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+      - --web.enable-lifecycle
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+    networks: [retrace]
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml"]
+    volumes: [./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro]
+    restart: unless-stopped
+    networks: [retrace]
+
+  loki:
+    image: grafana/loki:3.5.0
+    command: ["-config.file=/etc/loki/config.yaml"]
+    volumes:
+      - ./loki/config.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+    restart: unless-stopped
+    networks: [retrace]
+
+  tempo-init: # Tempo runs as uid 10001; make its volume writable once.
+    image: grafana/tempo:2.7.2
+    user: root
+    entrypoint: ["chown", "-R", "10001:10001", "/var/tempo"]
+    volumes: [tempo-data:/var/tempo]
+
+  tempo:
+    image: grafana/tempo:2.7.2
+    command: ["-config.file=/etc/tempo/config.yaml"]
+    volumes:
+      - ./tempo/config.yaml:/etc/tempo/config.yaml:ro
+      - tempo-data:/var/tempo
+    depends_on:
+      tempo-init: { condition: service_completed_successfully }
+    restart: unless-stopped
+    networks: [retrace]
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_DEFAULT_THEME: dark
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/retrace.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["${GRAFANA_PORT:-3000}:3000"]
+    depends_on: [prometheus, loki, tempo]
+    restart: unless-stopped
+    networks: [retrace]
+
+  # ---------- AI on-call responder (receives Alertmanager webhooks) ----------
+  oncall-agent:
+    build: ../oncall-agent
+    image: retrace-oncall-agent:local # built on the server from oncall-agent/
+    environment:
+      PORT: 8080
+      PROMETHEUS_URL: http://prometheus:9090
+      LOKI_URL: http://loki:3100
+      TEMPO_URL: http://tempo:3200
+      RUNBOOK_DIR: /runbooks
+      INCIDENT_LOG: /data/incidents.jsonl
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-sonnet-5-5}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_REPOSITORY: ${GITHUB_REPOSITORY:-}
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
+      GRAFANA_URL: ${GRAFANA_URL:-http://localhost:3000}
+    volumes:
+      - ../_docs/runbooks:/runbooks:ro
+      - oncall-data:/data
+    # Not published: only Alertmanager (same network) can reach the webhook.
+    restart: unless-stopped
+    networks: [retrace]
+
+networks:
+  retrace: {}
+
+volumes:
+  dev-data: {}
+  prod-data: {}
+  prometheus-data: {}
+  loki-data: {}
+  tempo-data: {}
+  grafana-data: {}
+  oncall-data: {}

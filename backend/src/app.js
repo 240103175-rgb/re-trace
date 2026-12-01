@@ -2,21 +2,63 @@
 import express from 'express';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { loadConfig } from './config.js';
 import { nodeDeps } from './crypto.js';
 import { AppError } from './domain/errors.js';
 import { createServices, userDto } from './domain/services.js';
+import { log } from './observability/logger.js';
+import { createMetrics, httpMetrics, instrumentServices, registerStateGauges, routeOf } from './observability/metrics.js';
 
 /**
  * @param {object} o
  * @param {object} o.repo repository (memory or sql)
  * @param {() => number} [o.now]
  * @param {string|null} [o.staticDir] built frontend (frontend/dist)
+ * @param {ReturnType<typeof loadConfig>} [o.config]
+ * @param {import('@opentelemetry/api').Meter} [o.meter] defaults to the global OpenTelemetry meter
  */
-export function createApp({ repo, now = Date.now, staticDir = null }) {
-  const svc = createServices(repo, nodeDeps(now));
+export function createApp({ repo, now = Date.now, staticDir = null, config = loadConfig(), meter }) {
+  const m = createMetrics(meter);
+  registerStateGauges(m, repo);
+  const svc = instrumentServices(createServices(repo, nodeDeps(now)), m);
   const app = express();
   app.disable('x-powered-by');
+
+  // Liveness/readiness for deploy smoke tests and Docker health checks. Not part of the API contract.
+  const startedAt = Date.now();
+  app.get('/healthz', async (_req, res) => {
+    const body = { status: 'ok', environment: config.appEnv, version: config.version, storage: repo.kind, uptimeSeconds: Math.round((Date.now() - startedAt) / 1000) };
+    try {
+      await repo.findUserById(0); // cheap storage round trip
+      res.json(body);
+    } catch (err) {
+      log.error('health check failed', { 'error.message': err?.message });
+      res.status(503).json({ ...body, status: 'unavailable' });
+    }
+  });
+
+  app.use(httpMetrics(m));
+  app.use((req, res, next) => {
+    if (!req.originalUrl.startsWith('/api/')) return next();
+    const start = Date.now();
+    res.once('finish', () => {
+      const attrs = { 'http.request.method': req.method, 'http.route': routeOf(req), 'http.response.status_code': res.statusCode, 'duration.ms': Date.now() - start };
+      // The error itself is logged at ERROR by the error handler below, with its message.
+      if (res.statusCode >= 500) log.warn('request failed', attrs);
+      else log.info('request', attrs);
+    });
+    next();
+  });
   app.use(express.json({ limit: '100kb' }));
+
+  // Development-only fault injection (CHAOS_ERROR_RATE, CHAOS_LATENCY_MS) to exercise alerts and the on-call agent.
+  if (config.chaosErrorRate > 0 || config.chaosLatencyMs > 0) {
+    log.warn('fault injection enabled', { 'chaos.error_rate': config.chaosErrorRate, 'chaos.latency_ms': config.chaosLatencyMs });
+    app.use('/api/v1', async (_req, _res, next) => {
+      if (config.chaosLatencyMs) await new Promise((r) => setTimeout(r, Math.random() * config.chaosLatencyMs));
+      next(Math.random() < config.chaosErrorRate ? new Error('chaos: injected failure') : undefined);
+    });
+  }
 
   const api = express.Router();
   const h = (fn) => async (req, res, next) => {
@@ -94,8 +136,8 @@ export function createApp({ repo, now = Date.now, staticDir = null }) {
     if (err?.type === 'entity.parse.failed' || err?.type === 'entity.too.large') {
       return res.status(400).json({ error: { code: 'validation_error', message: 'Invalid JSON body' } });
     }
-    // Log the method and path only — never bodies (passwords) or headers (tokens).
-    console.error(`[error] ${req.method} ${req.path}:`, err?.message ?? err);
+    // Log the method and route only — never bodies (passwords) or headers (tokens).
+    log.error('unhandled error', { 'http.request.method': req.method, 'http.route': routeOf(req), 'error.type': err?.name ?? 'Error', 'error.message': err?.message ?? String(err) });
     res.status(500).json({ error: { code: 'server_error', message: 'Internal error' } });
   });
 

@@ -1,0 +1,12 @@
+**/node_modules
+**/dist
+**/data
+**/*.db
+.git
+.github
+.env
+deploy
+oncall-agent
+_docs
+*.md
+!frontend/**/*.md

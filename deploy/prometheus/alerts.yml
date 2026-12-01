@@ -1,0 +1,133 @@
+# Alert rules for Re:Trace application metrics (both environments).
+# Every alert keeps the `deployment_environment_name` label, so on-call can tell production from development.
+# Runbooks: _docs/runbooks/<alertname>.md — the AI on-call agent reads them too.
+#
+# Metric names come from backend/src/observability/metrics.js via the OTel Collector.
+
+groups:
+  - name: retrace-availability
+    rules:
+      - alert: RetraceDown
+        # retrace_users is an observable gauge exported every 10-15 s; silence means the app (or its telemetry) is gone.
+        expr: |
+          absent_over_time(retrace_users{deployment_environment_name="production"}[3m])
+        for: 1m
+        labels:
+          severity: critical
+          deployment_environment_name: production
+        annotations:
+          summary: "Re:Trace production sends no telemetry"
+          description: "No metrics from retrace-api in production for 3+ minutes. The service, its container or the telemetry pipeline is down."
+          runbook_url: "https://github.com/240103175-rgb/kaskelen-booking/blob/main/_docs/runbooks/RetraceDown.md"
+
+      - alert: RetraceHighErrorRate
+        expr: |
+          (
+            sum by (deployment_environment_name) (rate(retrace_http_request_duration_seconds_count{http_response_status_code=~"5.."}[5m]))
+            /
+            sum by (deployment_environment_name) (rate(retrace_http_request_duration_seconds_count[5m]))
+          ) > 0.05
+          and
+          sum by (deployment_environment_name) (rate(retrace_http_request_duration_seconds_count[5m])) > 0.02
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.deployment_environment_name }}: {{ $value | humanizePercentage }} of API requests fail with 5xx"
+          description: "More than 5% of API requests returned 5xx for 3 minutes."
+          runbook_url: "https://github.com/240103175-rgb/kaskelen-booking/blob/main/_docs/runbooks/RetraceHighErrorRate.md"
+
+      - alert: RetraceHighLatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (deployment_environment_name, le) (rate(retrace_http_request_duration_seconds_bucket[5m]))
+          ) > 1
+          and
+          sum by (deployment_environment_name) (rate(retrace_http_request_duration_seconds_count[5m])) > 0.02
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.deployment_environment_name }}: API p95 latency is {{ $value | humanizeDuration }}"
+          description: "95th percentile of API request duration has been above 1 s for 5 minutes."
+          runbook_url: "https://github.com/240103175-rgb/kaskelen-booking/blob/main/_docs/runbooks/RetraceHighLatency.md"
+
+  - name: retrace-security
+    rules:
+      - alert: RetraceLoginFailureSpike
+        # Possible credential stuffing / brute force against sign-in.
+        expr: |
+          sum by (deployment_environment_name) (rate(retrace_auth_logins_total{result="failure"}[5m])) > 0.1
+          and
+          (
+            sum by (deployment_environment_name) (rate(retrace_auth_logins_total{result="failure"}[5m]))
+            /
+            sum by (deployment_environment_name) (rate(retrace_auth_logins_total[5m]))
+          ) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.deployment_environment_name }}: sign-in failures spiked to {{ $value | humanize }}/s"
+          description: "More than half of sign-in attempts fail, at more than 6 per minute. Possible brute-force attempt."
+          runbook_url: "https://github.com/240103175-rgb/kaskelen-booking/blob/main/_docs/runbooks/RetraceLoginFailureSpike.md"
+
+      - alert: RetraceAccessDeniedSurge
+        # Users hitting cases/admin endpoints they may not use: probing, or a broken access rule after a deploy.
+        expr: |
+          sum by (deployment_environment_name) (increase(retrace_business_errors_total{error_code="forbidden"}[10m])) > 20
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.deployment_environment_name }}: {{ $value | humanize }} forbidden requests in 10 min"
+          description: "Unusual number of 403 forbidden responses from access control."
+          runbook_url: "https://github.com/240103175-rgb/kaskelen-booking/blob/main/_docs/runbooks/RetraceAccessDeniedSurge.md"
+
+  - name: retrace-business-change
+    # "The metrics changed": compare the last window with the same window one hour earlier.
+    rules:
+      - alert: RetraceHighRiskSurge
+        # A new scam wave, or a regression in risk rules (domain/risk.js).
+        expr: |
+          sum by (deployment_environment_name) (increase(retrace_risk_assessments_total{risk_level="high"}[30m])) > 5
+          and
+          sum by (deployment_environment_name) (rate(retrace_risk_assessments_total{risk_level="high"}[30m]))
+            > 3 * sum by (deployment_environment_name) (rate(retrace_risk_assessments_total{risk_level="high"}[30m] offset 1h))
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.deployment_environment_name }}: high-risk assessments tripled versus an hour ago"
+          description: "High-risk assessments are more than 3x the previous hour. Check whether it is a real scam wave or a change in risk rules."
+          runbook_url: "https://github.com/240103175-rgb/kaskelen-booking/blob/main/_docs/runbooks/RetraceHighRiskSurge.md"
+
+      - alert: RetraceValidationErrorSpike
+        # Frontend and API disagree after a deploy (contract drift), or a client sends bad data.
+        expr: |
+          sum by (deployment_environment_name) (rate(retrace_business_errors_total{error_code="validation_error"}[10m])) > 0.05
+          and
+          sum by (deployment_environment_name) (rate(retrace_business_errors_total{error_code="validation_error"}[10m]))
+            > 3 * sum by (deployment_environment_name) (rate(retrace_business_errors_total{error_code="validation_error"}[10m] offset 1h))
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.deployment_environment_name }}: validation errors tripled versus an hour ago"
+          description: "Rejected requests with validation_error rose sharply. Compare with the latest deployment."
+          runbook_url: "https://github.com/240103175-rgb/kaskelen-booking/blob/main/_docs/runbooks/RetraceValidationErrorSpike.md"
+
+      - alert: RetraceTrafficDrop
+        # Requests fell by more than 80% versus an hour ago while there was real traffic: users may be blocked.
+        expr: |
+          sum by (deployment_environment_name) (rate(retrace_http_request_duration_seconds_count{deployment_environment_name="production"}[15m]))
+            < 0.2 * sum by (deployment_environment_name) (rate(retrace_http_request_duration_seconds_count{deployment_environment_name="production"}[15m] offset 1h))
+          and
+          sum by (deployment_environment_name) (rate(retrace_http_request_duration_seconds_count{deployment_environment_name="production"}[15m] offset 1h)) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "production: API traffic dropped by more than 80% versus an hour ago"
+          description: "Current request rate is {{ $value | humanize }}/s. Check the frontend, sign-in and the latest deployment."
+          runbook_url: "https://github.com/240103175-rgb/kaskelen-booking/blob/main/_docs/runbooks/RetraceTrafficDrop.md"
