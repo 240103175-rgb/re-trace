@@ -4,7 +4,19 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#0b1220" />
+    <meta name="description" content="Re:Trace — расследование подозрительных онлайн-схем: доказательства, связи, объяснимая оценка риска и отчёты." />
+    <meta name="color-scheme" content="dark light" />
     <title>Re:Trace</title>
+    <script>
+      // Apply the saved theme before first paint (no flash of the wrong theme).
+      try {
+        var t = JSON.parse(localStorage.getItem('retrace_theme') || '"system"');
+        var d = JSON.parse(localStorage.getItem('retrace_density') || '"comfortable"');
+        if (t === 'system') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        document.documentElement.dataset.theme = t;
+        document.documentElement.dataset.density = d;
+      } catch (e) {}
+    </script>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />

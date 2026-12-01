@@ -12,6 +12,28 @@ Issues and the full development history (PM → QA → engineer → QA engineer)
 
 **Stack:** React + TypeScript + Vite · Node.js + Express · Sequelize ORM + SQLite · OpenAPI 3.1 · Vitest, node:test · GitHub Actions · Docker · OpenTelemetry → Prometheus, Loki, Tempo, Grafana · AI on-call agent (Claude).
 
+## Interface highlights
+
+- **Two themes** (dark, light, or follow the OS) and two densities, remembered per browser; no flash on load.
+- **Command palette** (`Ctrl/⌘ K`): find any case, recent cases, jump to pages, switch theme. `?` lists all shortcuts
+  (`/` search, `N` new case, `G C` / `G A` navigation, `1…6` case tabs, `Ctrl/⌘ Enter` save, `Esc` close).
+- **Cases list**: instant debounced search with highlighted matches, status chips with counts, high-risk filter,
+  pinned cases on top, relative times, risk meter, CSV export, case templates for common scams.
+- **Case workspace**: investigation progress checklist, clickable stats, grouped timeline with type filter,
+  private per-browser notes, copy link, JSON export, status change with **Undo**.
+- **Evidence**: search, type/verification filters and sorting, one-click verification change, live warning for
+  suspicious links (same rules as the risk score), type and amount suggestions while typing.
+- **Entity extraction**: phones, cards (stored masked), links, @handles, e-mails and wallets found in evidence
+  text are suggested as entities — one click to create, or create all.
+- **Entities**: edit in place, filter and search, link count, "show on graph", relationship form with swap and preview.
+- **Graph**: force-directed or circular layout, zoom/pan/drag, neighbour highlight, type legend filter, search,
+  hub rings, dashed edges without supporting evidence, fullscreen, SVG export.
+- **Risk**: gauge, rule contribution bar, references that jump to the exact evidence or entity, next-step advice.
+- **Reports**: table of contents, summary, SHA-256 fingerprint of the frozen snapshot, Markdown/JSON download, print.
+- **Admin**: clickable stats with status distribution, CSV exports, user search with case counts, audit filters and size.
+- **Polish**: skeleton loading, accessible confirm dialogs instead of `window.confirm`, toasts with actions,
+  offline banner, session-expired recovery, skip link, focus management, reduced-motion support, mobile layout.
+
 ## Run
 
 Requires Node.js 22.15+.

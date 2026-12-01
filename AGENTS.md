@@ -33,6 +33,8 @@ Demo accounts (synthetic, see `backend/src/seedData.js`): investigator `aigerim@
 | `frontend/src/services/` | `RetraceApi`, `mockService`, `httpService` |
 | `frontend/src/pages/`, `components/` | Screens |
 | `frontend/src/lib/text.ts` | All UI text (Russian) |
+| `frontend/src/components/Shell.tsx`, `ui.tsx`, `icons.tsx` | App shell, command palette, shared UI kit, icon set |
+| `frontend/src/lib/` | `prefs` (theme/density), `hotkeys`, `confirm` (dialogs), `toast`, `extract` (entities from text), `workspace` (pins, recent, notes), `download` (CSV/JSON/clipboard/SHA-256) |
 | `backend/src/config.js` | `APP_ENV` (development / production) and runtime flags |
 | `backend/src/telemetry.js`, `backend/src/observability/` | OpenTelemetry SDK, structured logger, application metrics |
 | `deploy/` | Dockerfile targets, compose for both environments, collector, Prometheus alerts, Grafana dashboard |
@@ -66,3 +68,4 @@ If you were not told your role, ask before doing anything.
 - A risk score is an indicator, never proof — keep that wording in the UI and reports.
 - Demo data is synthetic. Never commit real personal data, secrets, `.env` or the `data/` folder.
 - Keep code, comments, commits and docs in English; UI text in Russian.
+- Use `useConfirm()` for destructive actions (never `window.confirm`), theme tokens for colours (both themes), and keep single-key shortcuts inert while typing.
