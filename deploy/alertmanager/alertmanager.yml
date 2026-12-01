@@ -1,0 +1,21 @@
+# Every alert goes to the AI on-call agent first. It investigates (metrics, logs, traces, runbook,
+# recent deployments), writes an incident report, and escalates to humans (GitHub issue / Slack).
+route:
+  receiver: ai-oncall
+  group_by: [alertname, deployment_environment_name]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: ai-oncall
+    webhook_configs:
+      - url: http://oncall-agent:8080/alerts
+        send_resolved: true
+        max_alerts: 20
+
+inhibit_rules:
+  # When production is down, do not page separately for its error rate or latency.
+  - source_matchers: [alertname="RetraceDown"]
+    target_matchers: [alertname=~"RetraceHighErrorRate|RetraceHighLatency|RetraceTrafficDrop"]
+    equal: [deployment_environment_name]

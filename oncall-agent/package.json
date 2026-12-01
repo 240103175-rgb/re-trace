@@ -1,0 +1,16 @@
+{
+  "name": "@retrace/oncall-agent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI on-call responder for Re:Trace alerts (Alertmanager webhook -> Claude + Prometheus/Loki/Tempo -> incident report)",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "demo": "curl -sS -X POST -H 'content-type: application/json' --data @test/fixtures/high-error-rate.json http://localhost:8080/alerts"
+  }
+}

@@ -1,0 +1,89 @@
+# Continuous delivery to DEVELOPMENT.
+# Every push to main that passes CI builds ONE image, tags it sha-<commit> and `development`,
+# and deploys it to the development environment. Production never builds: it only promotes
+# an image that already ran here (see promote.yml).
+name: Deploy to development
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch: # deploy the selected branch to development by hand
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-development
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    environment:
+      name: development
+      url: ${{ vars.APP_URL }}
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+
+      - name: Image name
+        run: |
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${SHA::7}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          provenance: false # single manifest, so promotion can read the revision label
+          build-args: APP_VERSION=${{ env.SHORT_SHA }}
+          tags: |
+            ${{ env.IMAGE }}:sha-${{ env.SHORT_SHA }}
+            ${{ env.IMAGE }}:development
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy to the development server
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH || 'kaskelen-booking/deploy' }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./deploy/remote-deploy.sh app-dev
+
+      - name: Smoke test
+        if: vars.APP_URL != ''
+        run: |
+          for i in $(seq 1 24); do
+            body=$(curl -fsS "${{ vars.APP_URL }}/healthz" || true)
+            echo "$body"
+            if echo "$body" | grep -q "\"version\":\"$SHORT_SHA\""; then exit 0; fi
+            sleep 5
+          done
+          echo "::error::development did not report version $SHORT_SHA on /healthz"
+          exit 1
+
+      - name: Summary
+        run: |
+          {
+            echo "### Deployed to development"
+            echo "- Image: \`$IMAGE:sha-$SHORT_SHA\` (also tagged \`development\`)"
+            echo "- Promote it with **Actions → Promote to production → Run workflow** (leave *version* empty to take what development runs now)."
+          } >> "$GITHUB_STEP_SUMMARY"

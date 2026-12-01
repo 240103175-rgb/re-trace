@@ -10,11 +10,11 @@ Open a **case**, record **evidence** (messages, links, accounts, payments, obser
 
 Issues and the full development history (PM → QA → engineer → QA engineer) live in the original repository: https://github.com/240103175-rgb/retrace
 
-**Stack:** React + TypeScript + Vite · Node.js + Express · Sequelize ORM + SQLite · OpenAPI 3.1 · Vitest, node:test · GitHub Actions.
+**Stack:** React + TypeScript + Vite · Node.js + Express · Sequelize ORM + SQLite · OpenAPI 3.1 · Vitest, node:test · GitHub Actions · Docker · OpenTelemetry → Prometheus, Loki, Tempo, Grafana · AI on-call agent (Claude).
 
 ## Run
 
-Requires Node.js 22.13+.
+Requires Node.js 22.15+.
 
 ```bash
 npm install
@@ -42,6 +42,28 @@ npm run dev
 | `daniyar@retrace.test` | investigator (1 case) | `demo-password` |
 | `admin@retrace.test` | admin | `demo-password` |
 
+## Environments, CI/CD and observability
+
+Two environments from one image: **development** (deployed automatically after CI passes on `main`) and
+**production** (only via the manual **Actions → Promote to production** workflow, which re-tags the tested image,
+waits for approval, smoke-tests and rolls back on failure). OpenTelemetry sends traces, metrics and logs to a
+collector → Tempo, Prometheus, Loki; Grafana shows the **Re:Trace — Application** dashboard; Prometheus alerts go
+to an AI on-call agent that investigates and opens an incident issue. Details: [`_docs/devops.md`](_docs/devops.md).
+
+```bash
+cd deploy && cp .env.example .env
+docker compose up -d --build app-dev otel-collector prometheus alertmanager loki tempo grafana oncall-agent
+./promote-local.sh                                   # development -> production
+node ../scripts/traffic.mjs --url http://localhost:3201   # synthetic load for the dashboard
+```
+
+| URL | |
+|---|---|
+| http://localhost:3201 | development (demo accounts) |
+| http://localhost:3202 | production (no demo data) |
+| http://localhost:3000 | Grafana (admin / value from `.env`) |
+| `/healthz` | environment, version, storage |
+
 ## Test
 
 ```bash
@@ -60,4 +82,6 @@ npm run validate:api    # openapi.yml
 | `_docs/test-plan.md` | Test levels and the manual session |
 | `_docs/process.md`, `_docs/task-template.md`, `_docs/team/*.md` | How issues move: PM → QA → engineer → QA engineer |
 | `openapi.yml` | API contract |
+| `_docs/devops.md` | Environments, CI/CD promotion, OpenTelemetry, metrics, dashboard, alerts, AI on-call |
+| `_docs/runbooks/` | One runbook per alert (also read by the on-call agent) |
 | `AGENTS.md` | Context for coding agents |
